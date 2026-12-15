@@ -17,7 +17,6 @@ import {
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { parse as parseJsonc, stringify as stringifyJsonc } from 'comment-json';
 
 import { TextDocument } from "vscode-languageserver-textdocument";
 import {
@@ -34,6 +33,7 @@ import {
 
 import * as Validator from './validator.js';
 import { createOnCodeActionHandler } from "./codeActions.js";
+import { addWordToConfigFile, addWordToDictionaryFile } from './configWriter.js';
 import commandLineArgs from 'command-line-args';
 
 const optionDefinitions = [
@@ -108,7 +108,15 @@ connection.onInitialized(async () => {
     });
   }
 
-  const watchers: FileSystemWatcher[] = [{ globPattern: '**/cspell.{json,yaml,yml}' }, { globPattern: '**/.cspell.json' }];
+  // Every config file name cspell searches for. See
+  // https://cspell.org/docs/Configuration#configuration-file-locations
+  const watchers: FileSystemWatcher[] = [
+    { globPattern: '**/{.cspell,cspell,.cSpell,cSpell}.{json,jsonc,yaml,yml}' },
+    { globPattern: '**/{.cspell,cspell}.config.{json,jsonc,yaml,yml,js,cjs,mjs,toml}' },
+    { globPattern: '**/.config/{.cspell,cspell,.cSpell,cSpell}.{json,jsonc,yaml,yml}' },
+    { globPattern: '**/.config/{.cspell,cspell}.config.{json,jsonc,yaml,yml,js,cjs,mjs,toml}' },
+    { globPattern: '**/package.json' },
+  ];
   if (options.config) {
     let baseUri: string;
     let pattern: string;
@@ -205,81 +213,58 @@ export async function getSettingsForDocument(textDocument: TextDocument) {
   return documentSettings;
 }
 
+function reportError(message: string) {
+  connection.console.error(message);
+  connection.window.showErrorMessage(`cspell: ${message}`);
+}
+
 connection.onExecuteCommand(async (params: ExecuteCommandParams) => {
   const { command, arguments: args } = params;
   if (COMMANDS.indexOf(command) < 0) {
     return;
   }
 
-  const diagnosticInfo = args![0];
-  const { uri, range, name: dictName, path: dictPath } = diagnosticInfo;
-  const document = documents.get(uri!);
+  const { uri, range, name: dictName, path: dictPath } = args?.[0] ?? {};
+  const document = documents.get(uri);
   if (!document) {
-    return { error: `Could not get document for ${uri}` };
+    return reportError(`Could not find the document ${uri}.`);
   }
   const word = document.getText(range);
   if (!word) {
-    return { error: 'Could not extract the word from the message.' };
+    return reportError('Could not extract the word to add.');
   }
 
-  if (command == "AddToUserWordsConfig" || command == "AddToWorkspaceWordsConfig") {
-    const docPath = fileURLToPath(uri);
-    let configPath: string | undefined = options.config;
-    if (!configPath) {
-        const config = await getDefaultConfigLoader().searchForConfig(docPath);
+  let target: string | undefined = dictName;
+  try {
+    if (command == "AddToUserWordsConfig" || command == "AddToWorkspaceWordsConfig") {
+      let configPath: string | undefined = options.config;
+      let initial: CSpellUserSettings = {};
+      if (!configPath && uri.startsWith('file:')) {
+        const config = await getDefaultConfigLoader().searchForConfig(fileURLToPath(uri));
         configPath = config?.source?.filename;
-    }
-
-    let currentSettings: CSpellUserSettings = {};
-
-    if (configPath) {
-        try {
-            currentSettings = parseJsonc(fs.readFileSync(configPath, 'utf-8')) as CSpellUserSettings;
-        } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-                return { error: `Could not parse ${configPath}: ${(e as Error).message}` };
-            }
-        }
-    } else {
+      }
+      if (!configPath) {
         if (!workspaceRoot) {
-            return { error: 'Cannot determine workspace root to create a new cspell.json file.' };
+          return reportError('Cannot determine workspace root to create a new cspell.json file.');
         }
         configPath = path.join(workspaceRoot, 'cspell.json');
-        currentSettings = defaultSettings;
+        initial = defaultSettings;
+      }
+      target = configPath;
+
+      const key = command == "AddToUserWordsConfig" ? "userWords" : "words";
+      addWordToConfigFile(configPath, word, { sort: options.sortWords, key, initial });
+      revalidateAllOpenDocuments();
+      return;
     }
-
-
-    if (!configPath.endsWith(".json")) {
-      return { error: `Only JSON config files are supported` };
+    if (command == "AddToCustomDictionary") {
+      addWordToDictionaryFile(dictPath, word);
+      await refreshDictionaryCache(0);
+      revalidateAllOpenDocuments();
+      return;
     }
-
-    const attribute = command == "AddToUserWordsConfig" ? "userWords" : "words"
-    // Add the word to the user words array
-    const words = currentSettings[attribute] || [];
-    if (!words.includes(word)) {
-        words.push(word);
-    }
-    currentSettings[attribute] = words;
-
-    // Sort words before write if settings in enabled
-    if(options.sortWords) {
-      currentSettings.userWords?.sort((a, b) => a.localeCompare(b, 'en', {'sensitivity': 'base'}))
-      currentSettings.words?.sort((a, b) => a.localeCompare(b, 'en', {'sensitivity': 'base'}))
-    }
-
-    // Write to file
-    fs.writeFileSync(configPath, stringifyJsonc(currentSettings, null, 2));
-
-    revalidateAllOpenDocuments();
-    return { result: `Added "${word}" to the dictionary.` };
-  }
-  if (command == "AddToCustomDictionary") {
-    // Assumes the file breaks lines with LF and it ends with a \n already,
-    // instead of trying to be clever
-    fs.appendFileSync(dictPath, `${word}\n`);
-
-    refreshDictionaryCache(0).then(() => revalidateAllOpenDocuments());
-    return { result: `Added ${word} to ${dictName} dictionary.` };
+  } catch (e) {
+    return reportError(`Failed to add "${word}" to ${target ?? 'config'}: ${(e as Error).message}`);
   }
 });
 

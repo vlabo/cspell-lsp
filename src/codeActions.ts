@@ -7,7 +7,7 @@ import { CodeAction, CodeActionKind, TextEdit } from 'vscode-languageserver-type
 
 import * as Validator from './validator.js';
 
-import { getSettingsForDocument } from './main';
+import { getSettingsForDocument } from './main.js';
 
 function extractDiagnosticData(diag: Diagnostic): Validator.SpellCheckerDiagnosticData {
   const { data } = diag;
@@ -37,8 +37,8 @@ class CodeActionHandler {
       context,
       textDocument: { uri },
     } = params;
-    const { diagnostics } = context;
-    const spellCheckerDiags = diagnostics;
+    // Only act on our own diagnostics; other language servers' diagnostics can be passed in too.
+    const spellCheckerDiags = context.diagnostics.filter((d) => !d.source || d.source === 'cSpell');
 
     if (!spellCheckerDiags.length) return [];
 
@@ -56,10 +56,13 @@ class CodeActionHandler {
     };
 
     const actions = await this.handlerCSpell({ ...ctx, diags: spellCheckerDiags });
+    // Target the diagnostic under the cursor, not whichever one happens to be first.
+    const diag = spellCheckerDiags.find((d) => rangeContains(d.range, params.range.start)) ?? spellCheckerDiags[0];
+    const diagnostics = [diag];
     const arg = {
       uri: params.textDocument.uri,
-      range: diagnostics[0].range,
-      message: diagnostics[0].message
+      range: diag.range,
+      message: diag.message
     }
 
     actions.push({
@@ -185,6 +188,13 @@ function crateWorkspaceAction(title: string, workspaceEdit: WorkspaceEdit, diags
     action.isPreferred = true;
   }
   return action;
+}
+
+function rangeContains(range: LangServerRange, pos: Position): boolean {
+  if (pos.line < range.start.line || pos.line > range.end.line) return false;
+  if (pos.line === range.start.line && pos.character < range.start.character) return false;
+  if (pos.line === range.end.line && pos.character > range.end.character) return false;
+  return true;
 }
 
 function isWordLikeSelection(doc: TextDocument, range: LangServerRange): boolean {
