@@ -15,6 +15,7 @@ import {
 } from "vscode-languageserver/node.js";
 
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -33,7 +34,7 @@ import {
 
 import * as Validator from './validator.js';
 import { createOnCodeActionHandler } from "./codeActions.js";
-import { addWordToConfigFile, addWordToDictionaryFile } from './configWriter.js';
+import { addWordToConfigFile, addWordToDictionaryFile, isWritableConfig } from './configWriter.js';
 import commandLineArgs from 'command-line-args';
 
 const optionDefinitions = [
@@ -46,7 +47,8 @@ const options = commandLineArgs(optionDefinitions);
 
 let defaultSettings: CSpellUserSettings = {};
 
-const COMMANDS = ['AddToUserWordsConfig', 'AddToWorkspaceWordsConfig', 'AddToCustomDictionary']
+// AddToUserWordsConfig is no longer offered as a code action but is kept so existing clients that invoke it keep working.
+const COMMANDS = ['AddToUserWordsConfig', 'AddToWorkspaceWordsConfig', 'AddToGlobalConfig', 'AddToCustomDictionary']
 
 // Create a connection for the server, using Node's IPC as a transport.
 // Also include all preview / proposed LSP features.
@@ -213,6 +215,45 @@ export async function getSettingsForDocument(textDocument: TextDocument) {
   return documentSettings;
 }
 
+export interface ConfigTargets {
+  /** The project config the document resolves to, or where a new one would be created. */
+  workspace?: string;
+  /** The global (user) cspell config. */
+  user?: string;
+}
+
+/** Work out which config files "add word" actions write to for a document. Unwritable formats are left out. */
+export async function getConfigTargets(textDocument: TextDocument): Promise<ConfigTargets> {
+  let workspace: string | undefined = options.config ? path.resolve(options.config) : undefined;
+  if (!workspace && textDocument.uri.startsWith('file:')) {
+    const config = await getDefaultConfigLoader().searchForConfig(fileURLToPath(textDocument.uri));
+    workspace = config?.source?.filename;
+  }
+  if (!workspace && workspaceRoot) {
+    workspace = path.join(workspaceRoot, 'cspell.json');
+  }
+
+  const global = await getGlobalSettingsAsync();
+  let user = global.source?.filename;
+  if (!user && global.globRoot) {
+    user = path.join(global.globRoot, 'cspell.json');
+  }
+
+  return {
+    workspace: workspace && isWritableConfig(workspace) ? workspace : undefined,
+    user: user && user !== workspace && isWritableConfig(user) ? user : undefined,
+  };
+}
+
+/** A short, human readable label for a file path, e.g. `my-project/.cspell.yaml` or `~/.config/cspell/cspell.json`. */
+export function displayPath(filePath: string): string {
+  if (workspaceRoot && filePath.startsWith(workspaceRoot + path.sep)) {
+    return path.relative(path.dirname(workspaceRoot), filePath);
+  }
+  const home = os.homedir();
+  return filePath.startsWith(home + path.sep) ? '~' + filePath.slice(home.length) : filePath;
+}
+
 function reportError(message: string) {
   connection.console.error(message);
   connection.window.showErrorMessage(`cspell: ${message}`);
@@ -254,6 +295,16 @@ connection.onExecuteCommand(async (params: ExecuteCommandParams) => {
 
       const key = command == "AddToUserWordsConfig" ? "userWords" : "words";
       addWordToConfigFile(configPath, word, { sort: options.sortWords, key, initial });
+      revalidateAllOpenDocuments();
+      return;
+    }
+    if (command == "AddToGlobalConfig") {
+      const { configPath } = args?.[0] ?? {};
+      if (!configPath) {
+        return reportError('Could not find the global cspell config.');
+      }
+      target = configPath;
+      addWordToConfigFile(configPath, word, { sort: options.sortWords, initial: { version: '0.2' } });
       revalidateAllOpenDocuments();
       return;
     }

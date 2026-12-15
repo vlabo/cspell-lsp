@@ -28,6 +28,17 @@ npm install -g @vlabo/cspell-lsp
 - macOS: `~/Library/Preferences/cspell/`
 - Windows: `%AppData%\cspell\Config\` -> Usually: `C:\Users\<username>\AppData\Roaming\cspell\config`
 
+## Code actions
+
+On a misspelled word, the server offers these quick fixes:
+
+- Replace it with one of cspell's suggestions.
+- `Add "word" to dictionary: <name>` for every custom dictionary with `addWords: true`.
+- `Add "word" to config: <path>` adds it to `words` in the project config the file resolves to (`.cspell.yaml`, `cspell.json`, etc.). If there isn't one, a `cspell.json` is created in the workspace root.
+- `Add "word" to user config: <path>` adds it to `words` in the global cspell config described above.
+
+JSON, JSONC, and YAML configs can be updated. Comments are kept. Other config formats (`.js`, `.toml`, and `package.json`) are left alone, so the config action isn't offered for them. If a write fails, the error is shown in the editor.
+
 ## Helix config
 `helix/languages.toml:`  
 ```toml
