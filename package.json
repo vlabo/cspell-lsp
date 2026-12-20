@@ -19,7 +19,8 @@
     "cspell-lib": "^8.17.1",
     "vscode-languageserver": "^9.0.1",
     "vscode-languageserver-textdocument": "^1.0.12",
-    "vscode-languageserver-types": "^3.17.5"
+    "vscode-languageserver-types": "^3.17.5",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.5"

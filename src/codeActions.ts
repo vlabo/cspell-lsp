@@ -7,7 +7,7 @@ import { CodeAction, CodeActionKind, TextEdit } from 'vscode-languageserver-type
 
 import * as Validator from './validator.js';
 
-import { getSettingsForDocument } from './main';
+import { displayPath, getConfigTargets, getSettingsForDocument } from './main.js';
 
 function extractDiagnosticData(diag: Diagnostic): Validator.SpellCheckerDiagnosticData {
   const { data } = diag;
@@ -37,8 +37,8 @@ class CodeActionHandler {
       context,
       textDocument: { uri },
     } = params;
-    const { diagnostics } = context;
-    const spellCheckerDiags = diagnostics;
+    // Only act on our own diagnostics; other language servers' diagnostics can be passed in too.
+    const spellCheckerDiags = context.diagnostics.filter((d) => !d.source || d.source === 'cSpell');
 
     if (!spellCheckerDiags.length) return [];
 
@@ -56,54 +56,49 @@ class CodeActionHandler {
     };
 
     const actions = await this.handlerCSpell({ ...ctx, diags: spellCheckerDiags });
+    // Target the diagnostic under the cursor, not whichever one happens to be first.
+    const diag = spellCheckerDiags.find((d) => rangeContains(d.range, params.range.start)) ?? spellCheckerDiags[0];
+    const word = textDocument.getText(diag.range);
+    if (!word) return actions;
+    const diagnostics = [diag];
     const arg = {
       uri: params.textDocument.uri,
-      range: diagnostics[0].range,
-      message: diagnostics[0].message
+      range: diag.range,
+      message: diag.message
     }
 
-    actions.push({
-      title: "Add to user words in config",
-       kind: CodeActionKind.QuickFix,
-       diagnostics: diagnostics,
-       command: {
-        title: "Add to user words in config",
-        command: "AddToUserWordsConfig",
-        arguments: [arg]
-       },
-    });
-    actions.push({
-      title: "Add to workspace words in config",
+    const addAction = (title: string, command: string, extra: Record<string, unknown> = {}): CodeAction => ({
+      title,
       kind: CodeActionKind.QuickFix,
-      diagnostics: diagnostics,
-      command: {
-        title: "Add to workspace words in config",
-        command: "AddToWorkspaceWordsConfig",
-        arguments: [arg]
-      },
+      diagnostics,
+      command: { title, command, arguments: [{ ...arg, ...extra }] },
     });
 
-    const settings = await getSettingsForDocument(ctx.textDocument);
+    const settings = await getSettingsForDocument(textDocument);
     const dictionaries = settings.dictionaries ?? [];
-    if (settings.dictionaryDefinitions && settings.dictionaryDefinitions.length > 0) {
-      const mutableDictionaries = settings.dictionaryDefinitions
-        .filter((dict) => 'path' in dict && 'addWords' in dict && dict.addWords)
-        .filter((dict) => dictionaries.indexOf(dict.name) >= 0 && dictionaries.indexOf(`!${dict.name}`) < 0);
-      const customDictionaryActions = mutableDictionaries.map((dict) => ({
-        title: `Add to ${dict.name} dictionary`,
-        kind: CodeActionKind.QuickFix,
-        diagnostics: diagnostics,
-        command: {
-          title: `Add to ${dict.name} dictionary`,
-          command: "AddToCustomDictionary",
-          arguments: [{
-            ...arg,
-            name: dict.name,
-            path: dict.path
-          }]
-        }
-      }));
-      actions.push(...customDictionaryActions);
+    const mutableDictionaries = (settings.dictionaryDefinitions ?? [])
+      .filter((dict) => 'path' in dict && 'addWords' in dict && dict.addWords)
+      .filter((dict) => dictionaries.indexOf(dict.name) >= 0 && dictionaries.indexOf(`!${dict.name}`) < 0);
+    for (const dict of mutableDictionaries) {
+      actions.push(
+        addAction(`Add "${word}" to dictionary: ${dict.name}`, 'AddToCustomDictionary', {
+          name: dict.name,
+          path: 'path' in dict ? dict.path : undefined,
+        }),
+      );
+    }
+
+    // Name the file each action writes to, so it's clear where the word will end up.
+    const targets = await getConfigTargets(textDocument);
+    if (targets.workspace) {
+      actions.push(addAction(`Add "${word}" to config: ${displayPath(targets.workspace)}`, 'AddToWorkspaceWordsConfig'));
+    }
+    if (targets.user) {
+      actions.push(
+        addAction(`Add "${word}" to user config: ${displayPath(targets.user)}`, 'AddToGlobalConfig', {
+          configPath: targets.user,
+        }),
+      );
     }
 
     return actions;
@@ -185,6 +180,13 @@ function crateWorkspaceAction(title: string, workspaceEdit: WorkspaceEdit, diags
     action.isPreferred = true;
   }
   return action;
+}
+
+function rangeContains(range: LangServerRange, pos: Position): boolean {
+  if (pos.line < range.start.line || pos.line > range.end.line) return false;
+  if (pos.line === range.start.line && pos.character < range.start.character) return false;
+  if (pos.line === range.end.line && pos.character > range.end.character) return false;
+  return true;
 }
 
 function isWordLikeSelection(doc: TextDocument, range: LangServerRange): boolean {
